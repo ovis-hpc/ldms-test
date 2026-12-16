@@ -626,7 +626,7 @@ class DockerCluster(LDMSDCluster):
         _slot = 1
         cont_build = [] # store (client, cont_param)
         lbl_cont_build = [] # store (client_name, cont_param) for reference
-        volumes = { src: {"bind": dst, "mode": mo } \
+        volumes = { src: {"bind": dst, "mode": f"{mo},z" } \
                     for src, dst, mo in map(lambda x:x.split(':'), mounts)
                 }
         idx = 0
