@@ -202,6 +202,15 @@ SET_LOG_LEVEL_BY_REGEX = next(id)
 
 LOG_LIST = next(id)
 
+# the log level of a subsystem that has not registered
+PREREG_SET_LEVEL = next(id)
+PREREG_LISTED = next(id)
+PREREG_REGISTER_KEEPS_LEVEL = next(id)
+PREREG_REGISTER_TWICE = next(id)
+PREREG_INVALID_NAME = next(id)
+PREREG_DEFAULT_LEVEL = next(id)
+PREREG_DEREGISTER_NULL = next(id)
+
 # -------------------------------
 #### Test Definition ####
 test = TADA.Test(test_suite = "LDMSD",
@@ -296,6 +305,31 @@ test.add_assertion(SET_LOG_LEVEL_BY_REGEX,
                 "of the matched log subsystems to the given value.")
 
 test.add_assertion(LOG_LIST, "Verify that ovis_log_list() works correctly.")
+
+test.add_assertion(PREREG_SET_LEVEL,
+                "Verify that ovis_log_set_level_by_name() succeeds and keeps " \
+                "the level when the subsystem has not registered.")
+test.add_assertion(PREREG_LISTED,
+                "Verify that ovis_log_list() reports a subsystem that has " \
+                "not registered with registered=false, and with " \
+                "registered=true after it registers.")
+test.add_assertion(PREREG_REGISTER_KEEPS_LEVEL,
+                "Verify that ovis_log_register() keeps the level that was " \
+                "set before the subsystem registered.")
+test.add_assertion(PREREG_REGISTER_TWICE,
+                "Verify that ovis_log_register() returns EEXIST when a " \
+                "subsystem that was configured before it registered " \
+                "registers twice.")
+test.add_assertion(PREREG_INVALID_NAME,
+                "Verify that a subsystem name that is empty or has a " \
+                "character that is not allowed is rejected with EINVAL by " \
+                "ovis_log_set_level_by_name() and ovis_log_register() " \
+                "and that no subsystem is created.")
+test.add_assertion(PREREG_DEFAULT_LEVEL,
+                "Verify that ovis_log_set_level_by_name() with the default " \
+                "level does not create a subsystem.")
+test.add_assertion(PREREG_DEREGISTER_NULL,
+                "Verify that ovis_log_deregister(NULL) returns.")
 
 # Start the test -----------------
 cluster = None
@@ -1546,9 +1580,133 @@ out = cont.read_file(cont_path)
 subsys_info = json.loads(out.strip())
 exp = [{"name": "test (default)",
         "desc": "The default log subsystem",
-        "level" : "CRITICAL,"}]
+        "level" : "CRITICAL,",
+        "registered" : "true"}]
 for n, l in zip(names, levels):
     exp += [{"name" : n,
             "desc" : n,
-            "level" : l if l != "ERROR" else "ERROR,CRITICAL"}]
+            "level" : l if l != "ERROR" else "ERROR,CRITICAL",
+            "registered" : "true"}]
 test.assert_test(LOG_LIST, exp == subsys_info, f"'{exp}' == '{subsys_info}'")
+
+# Test the log level of a subsystem that has not registered
+code = f"""\
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <errno.h>
+#include "ovis_log/ovis_log.h"
+
+#define NAME "libovis_log_test.pre"
+
+/* Return 1 if ovis_log_list() reports the subsystem with the given registered value. */
+static int listed(const char *name, const char *registered)
+{{
+    char key[256];
+    char *s, *p, *end;
+    int rc = 0;
+
+    s = ovis_log_list(NULL);
+    if (!s)
+        return 0;
+    snprintf(key, sizeof(key), "\\"name\\":\\"%s\\"", name);
+    p = strstr(s, key);
+    if (p) {{
+        end = strchr(p, '}}');
+        snprintf(key, sizeof(key), "\\"registered\\":\\"%s\\"", registered);
+        p = strstr(p, key);
+        rc = (p && end && (p < end));
+    }}
+    free(s);
+    return rc;
+}}
+
+int main(int argc, char **argv)
+{{
+    int rc;
+    ovis_log_t subsys, again, bad;
+    int set_rc, level_before, unreg_before, reg_errno, level_after;
+    int reg_after, again_errno, set_bad_rc, bad_errno, empty_errno, bad_left;
+    int default_rc, default_level;
+
+    rc = ovis_log_init("libovis_log_test", OVIS_LERROR|OVIS_LCRITICAL, 0);
+    if (rc)
+        exit(rc);
+
+    /* The level is set before the subsystem registers. */
+    set_rc = ovis_log_set_level_by_name(NAME, OVIS_LDEBUG);
+    level_before = ovis_log_get_level_by_name(NAME);
+    unreg_before = listed(NAME, "false");
+
+    errno = 0;
+    subsys = ovis_log_register(NAME, "desc");
+    reg_errno = subsys ? 0 : errno;
+    level_after = subsys ? subsys->level : -1;
+    reg_after = listed(NAME, "true");
+
+    errno = 0;
+    again = ovis_log_register(NAME, "desc");
+    again_errno = again ? 0 : errno;
+
+    /* Names that are not valid */
+    set_bad_rc = ovis_log_set_level_by_name("bad\\"name", OVIS_LDEBUG);
+    errno = 0;
+    bad = ovis_log_register("bad name", "desc");
+    bad_errno = bad ? 0 : errno;
+    errno = 0;
+    bad = ovis_log_register("", "desc");
+    empty_errno = bad ? 0 : errno;
+    bad_left = ovis_log_get_level_by_name("bad\\"name");
+    if (bad_left == -ENOENT)
+        bad_left = ovis_log_get_level_by_name("bad name");
+
+    /* The default level is not recorded for a subsystem that does not exist. */
+    default_rc = ovis_log_set_level_by_name("libovis_log_test.default", OVIS_LDEFAULT);
+    default_level = ovis_log_get_level_by_name("libovis_log_test.default");
+
+    ovis_log_deregister(NULL);
+
+    printf("{{\\"set_rc\\":%d,\\"level_before\\":%d,\\"unreg_before\\":%d,"
+           "\\"reg_errno\\":%d,\\"level_after\\":%d,\\"reg_after\\":%d,"
+           "\\"again_errno\\":%d,\\"set_bad_rc\\":%d,\\"bad_errno\\":%d,"
+           "\\"empty_errno\\":%d,\\"bad_left\\":%d,\\"default_rc\\":%d,"
+           "\\"default_level\\":%d,\\"survived\\":1}}\\n",
+           set_rc, level_before, unreg_before, reg_errno, level_after, reg_after,
+           again_errno, set_bad_rc, bad_errno, empty_errno, bad_left,
+           default_rc, default_level);
+    return 0;
+}}
+"""
+prog = "ovis_log_prereg_prog"
+write_compile_prog(cont, prog, code)
+rc, out = cont.exec_run(f"bash -c \"/data/{prog}\"")
+if rc:
+    raise RuntimeError(f"Failed to run {prog}. {out}")
+res = json.loads(out.strip().splitlines()[-1])
+
+DEBUG = OLEVEL_BITS["DEBUG"]
+
+test.assert_test(PREREG_SET_LEVEL,
+                 res["set_rc"] == 0 and res["level_before"] == DEBUG,
+                 f"set_rc == 0 and level_before == {DEBUG}: {res}")
+test.assert_test(PREREG_LISTED,
+                 res["unreg_before"] == 1 and res["reg_after"] == 1,
+                 f"unreg_before == 1 and reg_after == 1: {res}")
+test.assert_test(PREREG_REGISTER_KEEPS_LEVEL,
+                 res["reg_errno"] == 0 and res["level_after"] == DEBUG,
+                 f"reg_errno == 0 and level_after == {DEBUG}: {res}")
+test.assert_test(PREREG_REGISTER_TWICE, res["again_errno"] == errno.EEXIST,
+                 f"again_errno == {errno.EEXIST}: {res}")
+test.assert_test(PREREG_INVALID_NAME,
+                 res["set_bad_rc"] == errno.EINVAL \
+                    and res["bad_errno"] == errno.EINVAL \
+                    and res["empty_errno"] == errno.EINVAL \
+                    and res["bad_left"] == -errno.ENOENT,
+                 f"EINVAL ({errno.EINVAL}) for the bad names and no subsystem " \
+                 f"left ({-errno.ENOENT}): {res}")
+test.assert_test(PREREG_DEFAULT_LEVEL,
+                 res["default_rc"] == 0 and res["default_level"] == -errno.ENOENT,
+                 f"default_rc == 0 and default_level == {-errno.ENOENT}: {res}")
+test.assert_test(PREREG_DEREGISTER_NULL, res["survived"] == 1,
+                 f"survived == 1: {res}")
